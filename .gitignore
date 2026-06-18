@@ -15,6 +15,7 @@ build/
 .vscode/
 .idea/
 
-# Logs e bancos
+# Logs, bancos e zips
 *.log
 *.db
+*.zip

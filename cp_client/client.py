@@ -5,15 +5,27 @@ from datetime import timezone
 from typing import Optional, Callable, Awaitable
 
 import websockets
+from ocpp.routing import on
 from ocpp.v16 import ChargePoint as BaseChargePoint
-from ocpp.v16 import call
-from ocpp.v16.enums import RegistrationStatus, AuthorizationStatus, ChargePointStatus, ChargePointErrorCode, ReadingContext, Measurand, Reason
+from ocpp.v16 import call, call_result
+from ocpp.v16.enums import (
+    RegistrationStatus, 
+    AuthorizationStatus, 
+    ChargePointStatus, 
+    ChargePointErrorCode, 
+    ReadingContext, 
+    Measurand, 
+    Reason,
+    RemoteStartStopStatus,
+    UnlockStatus,
+)
 
 from store.state import state
 from store.conf_keys import configuration_keys
 from store.meters import meters
 from config.settings import settings
 from .base import setup_logger
+from .remote import RemoteCommandHandler
 from .context import set_transaction_id, get_connector_id, set_connector_id
 
 logger = setup_logger("cp_client")
@@ -25,7 +37,13 @@ class ChargePoint(BaseChargePoint):
         self._stop_requested = False
         self.connector_id = 1
 
+        self._command_queue = asyncio.Queue()
+        self._command_processor_task = None
+
+        self.remote_handler = RemoteCommandHandler(self)
+
     async def start(self):
+        self._command_processor_task = asyncio.create_task(self._process_command_queue())
         """Sobrescreve start para iniciar o loop de mensagens."""
         await super().start()
 
@@ -138,7 +156,7 @@ class ChargePoint(BaseChargePoint):
             meter_start=int(float(sampled_values[0].get("value")))
             
             start_kwargs = {
-                "connector_id":self.connector_id,
+                "connector_id":connector_id,
                 "id_tag":id_tag,
                 "meter_start":meter_start,
                 "timestamp":timestamp,
@@ -306,6 +324,72 @@ class ChargePoint(BaseChargePoint):
             self._stop_requested = True
             raise   # Re-lança para que a tarefa seja marcada como cancelada
 
+    @on("RemoteStartTransaction")
+    async def on_remote_start_transaction(self, id_tag: str, connector_id: int = None, charging_profile=None):
+        set_connector_id(connector_id)
+
+        logger.info(f"RemoteStartTransaction recebido: id_tag={id_tag}, connector_id={connector_id}")
+
+        actualStatus = state.get_connector_state(connector_id).get("status")
+
+        if actualStatus is not ChargePointStatus.available:
+            logger.warning(f"Já existe transação ativa no conector {connector_id}")
+            set_connector_id(None)
+            return call_result.RemoteStartTransaction(RemoteStartStopStatus.rejected)
+        
+        await self._command_queue.put(('remote_start', id_tag, connector_id, charging_profile))
+        set_connector_id(None)
+        return call_result.RemoteStartTransaction(RemoteStartStopStatus.accepted)
+    
+    @on("RemoteStopTransaction")
+    async def on_remote_stop_transaction(self, transaction_id: int, id_tag: str = None, reason: str = None, connector_id: int = None):
+
+        active_connector = state.is_transaction_active(transaction_id)
+
+        if not active_connector:
+            return call_result.RemoteStopTransaction(RemoteStartStopStatus.rejected)
+        
+        # Enfileira
+        await self._command_queue.put(('remote_stop', transaction_id, active_connector, id_tag, reason))
+        return call_result.RemoteStopTransaction(RemoteStartStopStatus.accepted)
+    
+    @on("UnlockConnector")
+    async def on_unlock_connector(self, connector_id: int):
+        # Verifica se o conector está ocupado (transação ativa?) – se sim, pode rejeitar
+        #if self._is_connector_in_use(connector_id):
+        #    return call_result.UnlockConnector(status=UnlockStatus.unlock_failed)  # ou NotSupported
+        # Enfileira
+        await self._command_queue.put(('unlock', connector_id))
+        return call_result.UnlockConnector(status=UnlockStatus.unlock_success)    
+
+    async def _process_command_queue(self):
+        # Formato do item: ('remote_start', id_tag, connector_id, charging_profile)
+        # ou ('remote_stop', transaction_id, connector_id, id_tag, reason)
+        # ou ('unlock', connector_id)
+        while not self._stop_requested:
+            try:
+                item = await self._command_queue.get()
+                if item is None:  # Sinal de parada
+                    break
+
+                command_type = item[0]
+                if command_type == 'remote_start':
+                    _, id_tag, connector_id, charging_profile = item
+                    await self.remote_handler.handle_remote_start(id_tag, connector_id, charging_profile)
+                elif command_type == 'remote_stop':
+                    _, transaction_id, connector_id, id_tag, reason = item
+                    await self.remote_handler.handle_remote_stop(transaction_id, connector_id, id_tag, reason)
+                elif command_type == 'unlock':
+                    _, connector_id = item
+                    await self.remote_handler.handle_unlock_connector(connector_id)
+                else:
+                    logger.warning(f"Tipo de comando desconhecido: {command_type}")
+
+            except asyncio.CancelledError:
+                logger.info("Processador de comandos cancelado")
+                break
+            except Exception as e:
+                logger.error(f"Erro no processador de comandos: {e}", exc_info=True)
 
 async def run_charge_point_with_reconnect(
     on_connect: Optional[Callable[[ChargePoint], Awaitable[None]]] = None,
@@ -404,6 +488,19 @@ async def run_charge_point_with_reconnect(
                             logger.error(f"Tarefa finalizou com exceção: {exc}")
                             # Relança a exceção para que o loop externo trate como falha
                             raise exc
+                    
+                    # Cancela o processador de comandos
+                    if cp._command_processor_task and not cp._command_processor_task.done():
+                        await cp._command_queue.put(None)  # sinal de parada
+                        cp._command_processor_task.cancel()
+                        try:
+                            await cp._command_processor_task
+                        except asyncio.CancelledError:
+                            pass
+                    
+                    # Cancelar tasks de recarga
+                    await cp.remote_handler.cancel_all_recharge_tasks()
+
                             
                 except asyncio.CancelledError:
                     logger.info("Cancelamento detectado, encerrando tarefas internas...")

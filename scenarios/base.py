@@ -72,7 +72,6 @@ class Scenario(ABC):
         Realiza um loop que envia meter_values periodicos ao servidor
         """
         
-        
         sampling_time=configuration_keys.get("MeterValueSampleInterval")
         
         inst_volt=float(meters.get_value(connector_id, Measurand.voltage))

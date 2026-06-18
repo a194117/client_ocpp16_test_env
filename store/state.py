@@ -14,6 +14,7 @@ class ConnectorState:
     connector_id: int
     status: enums.ChargePointStatus = enums.ChargePointStatus.available
     error_code: enums.ChargePointErrorCode = enums.ChargePointErrorCode.no_error
+    transaction_id: int | None = None
     info: str | None = None
     timestamp: datetime | None = None
 
@@ -85,7 +86,7 @@ class ChargePointState(BaseLockedState):
         connector_id: int,
         status: enums.ChargePointStatus,
         error_code: enums.ChargePointErrorCode = enums.ChargePointErrorCode.no_error,
-        info: str | None = None
+        info: str | None = None,
     ):
         """
         Atualiza o estado de um conector específico.
@@ -100,7 +101,6 @@ class ChargePointState(BaseLockedState):
                 return
         raise ValueError(f"Connector {connector_id} não encontrado")
     
-    
     def get_connector_state(self, connector_id: int) -> dict | None:
         """
         Retorna um dicionario contendo as propriedades do ConnectorState com o ID fornecido, ou None se não existir.
@@ -109,11 +109,45 @@ class ChargePointState(BaseLockedState):
             if connector.connector_id == connector_id:
                 return {
                     'connector_id': connector.connector_id,
+                    'transaction_id': connector.transaction_id,
                     'status': connector.status,
                     'error_code': connector.error_code,
                     'info': connector.info,
                     'timestamp': connector.timestamp,
                 }
+        raise ValueError(f"Connector {connector_id} não encontrado")
+    
+    @locked
+    def update_connector_transaction_id(
+        self,
+        connector_id: int,
+        transaction_id: int,
+    ):
+        for conn in self.connectors:
+            if conn.connector_id == connector_id:
+                conn.transaction_id = transaction_id
+                return
+        raise ValueError(f"Connector {connector_id} não encontrado")
+    
+
+    def get_connector_transaction_id(self, connector_id: int) -> int | None:
+        for connector in self.connectors:
+            if connector.connector_id == connector_id:
+                return connector.transaction_id
+        raise ValueError(f"Connector {connector_id} não encontrado")
+    
+
+    def is_transaction_active(self, transaction_id: int) -> int | None:
+        for connector in self.connectors:
+            if connector.transaction_id == transaction_id:
+                return connector.connector_id
+        return None
+    
+
+    def get_connector_status(self, connector_id: int) -> int | None:
+        for connector in self.connectors:
+            if connector.connector_id == connector_id:
+                return connector.status
         raise ValueError(f"Connector {connector_id} não encontrado")
     
         

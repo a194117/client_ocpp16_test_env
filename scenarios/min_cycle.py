@@ -70,12 +70,14 @@ class MinCycleScenario(Scenario):
             
         # 3. MeterValues durante a transação
         set_transaction_id(transaction_id)
+        state.update_connector_transaction_id(connector_id, transaction_id)
         stop_reason = await self.perform_recharge(cp.send_transaction_meter_values, recharge_value, connector_id, transaction_id)
 
         validated = await fsm.validate_transition(cp, connector_id, ChargePointStatus.finishing)
         if not validated:
             logger.error(f"It is not possible to access the state {ChargePointStatus.charging}")
             await fsm.validate_transition(cp, connector_id, ChargePointStatus.available)
+            state.update_connector_transaction_id(connector_id, None)
             set_connector_id(None)
             set_transaction_id(None)
             return False
@@ -87,10 +89,12 @@ class MinCycleScenario(Scenario):
         if not validated:
             logger.error(f"It is not possible to access the state {ChargePointStatus.charging}")
             await fsm.validate_transition(cp, connector_id, ChargePointStatus.available)
+            state.update_connector_transaction_id(connector_id, None)
             set_connector_id(None)
             set_transaction_id(None)
             return False
 
+        state.update_connector_transaction_id(connector_id, None)
         set_connector_id(None)
         set_transaction_id(None)
         return True
